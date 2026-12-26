@@ -39,6 +39,8 @@ use super::{PlaneConfig, PlaneState, VrrSupport};
 
 #[cfg(all(feature = "wayland_frontend", feature = "backend_gbm"))]
 mod y900;
+#[cfg(all(feature = "wayland_frontend", feature = "backend_gbm"))]
+pub use y900::Y900PendingMode;
 
 /// Connector color state resolved against the actual properties of the surface's connectors,
 /// ready to be put into an atomic request.
@@ -804,7 +806,10 @@ impl AtomicDrmSurface {
         }
 
         let mut pending = self.pending.write().unwrap();
+        self.use_mode_locked(&mut pending, mode)
+    }
 
+    fn use_mode_locked(&self, pending: &mut State, mode: Mode) -> Result<(), Error> {
         // check if new config is supported
         let new_blob = ModeBlob::prepare(self.device_fd(), mode, ModeSource::Explicit)?;
 

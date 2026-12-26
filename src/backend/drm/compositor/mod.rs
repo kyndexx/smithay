@@ -187,6 +187,7 @@ mod elements;
 mod frame_result;
 mod y900_scratch;
 
+pub use super::surface::atomic::Y900PendingMode;
 use elements::*;
 pub use frame_result::*;
 pub use y900_scratch::y900_render_scratch;
@@ -2730,6 +2731,39 @@ where
         let (w, h) = mode.size();
         self.swapchain.resize(w as _, h as _);
         Ok(())
+    }
+
+    /// Stage a user-requested fixed Y900 mode using the normal modeset preflight.
+    ///
+    /// The next regular frame performs the actual commit. Only same-size
+    /// requests are accepted, so the swapchain needs no resize. Never use
+    /// this as a fallback for automatic refresh changes.
+    pub fn y900_stage_manual_mode(&mut self, mode: Mode) -> std::io::Result<Y900PendingMode> {
+        use super::surface::DrmSurfaceInternal;
+        let DrmSurfaceInternal::Atomic(surface) = &*self.surface.internal else {
+            return Err(std::io::ErrorKind::Unsupported.into());
+        };
+        if self.reset_pending {
+            return Err(std::io::Error::other("resetting DRM surface"));
+        }
+        surface.y900_stage_manual_mode(mode)
+    }
+
+    /// Whether the current DRM state owns this exact request after a real commit.
+    /// This does not confirm physical scanout or presentation.
+    pub fn y900_manual_mode_committed(&self, ticket: &Y900PendingMode) -> bool {
+        use super::surface::DrmSurfaceInternal;
+        matches!(&*self.surface.internal, DrmSurfaceInternal::Atomic(surface)
+            if !self.reset_pending && surface.y900_manual_mode_committed(ticket))
+    }
+
+    /// Undo this mode request if it is still pending. Never sends a KMS request.
+    pub fn y900_cancel_manual_mode(&mut self, ticket: Y900PendingMode) -> bool {
+        use super::surface::DrmSurfaceInternal;
+        let DrmSurfaceInternal::Atomic(surface) = &*self.surface.internal else {
+            return false;
+        };
+        !self.reset_pending && surface.y900_cancel_manual_mode(ticket)
     }
 
     /// Attempt a blocking Y900 DSI-1 60/120 Hz transition on an idle compositor.

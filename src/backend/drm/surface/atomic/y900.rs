@@ -81,7 +81,121 @@ fn switch_blob(
     Ok(())
 }
 
+/// Identity of one preflighted Y900 manual mode request. Dropping the ticket
+/// releases its references without modifying pending or committed DRM state.
+#[must_use]
+#[derive(Debug)]
+pub struct Y900PendingMode {
+    previous: Mode,
+    original: Arc<ModeBlob>,
+    prepared: Arc<ModeBlob>,
+    target: Mode,
+    candidate: Arc<ModeBlob>,
+}
+
+impl Y900PendingMode {
+    fn stage(
+        current: &State,
+        pending: &mut State,
+        target: Mode,
+        preflight: impl FnOnce(&mut State) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let native =
+            |mode: Mode| mode.size() == (3840, 2560) && matches!(mode.vrefresh(), 30 | 60 | 90 | 120 | 144);
+        if current != pending
+            || !current.active
+            || current.vrr
+            || current.connectors.len() != 1
+            || current.resolved_color != pending.resolved_color
+            || expected_live_id(current, pending).is_none()
+            || !native(current.mode)
+            || !native(target)
+            || target == current.mode
+        {
+            return Err(Error::other("unsettled or unsupported Y900 manual mode"));
+        }
+        // Readback and prepared blobs may differ at handoff. Keep both
+        // identities alive across preflight and any subsequent reset.
+        let original = current.blob.clone().unwrap();
+        let prepared = pending.blob.clone().unwrap();
+        preflight(pending)?;
+        Ok(Self {
+            previous: current.mode,
+            original,
+            prepared,
+            target,
+            candidate: pending.blob.clone().unwrap(),
+        })
+    }
+
+    fn committed(&self, current: &State) -> bool {
+        current.active
+            && current.mode == self.target
+            && current
+                .blob
+                .as_ref()
+                .is_some_and(|b| Arc::ptr_eq(b, &self.candidate))
+    }
+
+    fn cancel(self, current: &State, pending: &mut State) -> bool {
+        if !current.active
+            || !pending.active
+            || current.mode != self.previous
+            || pending.mode != self.target
+            || !current
+                .blob
+                .as_ref()
+                .is_some_and(|b| Arc::ptr_eq(b, &self.original))
+            || !pending
+                .blob
+                .as_ref()
+                .is_some_and(|b| Arc::ptr_eq(b, &self.candidate))
+        {
+            return false;
+        }
+        pending.mode = self.previous;
+        pending.blob = Some(self.prepared);
+        true
+    }
+}
+
 impl AtomicDrmSurface {
+    pub(in crate::backend::drm) fn y900_stage_manual_mode(
+        &self,
+        target: Mode,
+    ) -> io::Result<Y900PendingMode> {
+        let compatible = std::fs::read("/sys/firmware/devicetree/base/compatible")?;
+        if !compatible.split(|b| *b == 0).any(|id| id == b"lenovo,y900") {
+            return Err(Error::other("requires Lenovo Y900"));
+        }
+        let current = self.state.read().unwrap();
+        let mut pending = self.pending.write().unwrap();
+        Y900PendingMode::stage(&current, &mut pending, target, |pending| {
+            let conn = *current.connectors.iter().next().unwrap();
+            let info = self.fd.get_connector(conn, false)?;
+            if info.interface() != connector::Interface::DSI
+                || info.interface_id() != 1
+                || info.state() != connector::State::Connected
+                || !info.modes().contains(&current.mode)
+                || !info.modes().contains(&target)
+                || !self.active.load(Ordering::SeqCst)
+            {
+                return Err(Error::other("requires active DSI-1 and advertised modes"));
+            }
+            self.use_mode_locked(pending, target).map_err(Error::other)
+        })
+    }
+
+    pub(in crate::backend::drm) fn y900_manual_mode_committed(&self, ticket: &Y900PendingMode) -> bool {
+        self.active.load(Ordering::SeqCst) && ticket.committed(&self.state.read().unwrap())
+    }
+
+    pub(in crate::backend::drm) fn y900_cancel_manual_mode(&self, ticket: Y900PendingMode) -> bool {
+        let current = self.state.read().unwrap();
+        let mut pending = self.pending.write().unwrap();
+        self.active.load(Ordering::SeqCst) && ticket.cancel(&current, &mut pending)
+    }
+
     pub(in crate::backend::drm) fn y900_switch(
         &self,
         target: Mode,
@@ -168,6 +282,7 @@ mod tests {
 
     fn panel(hz: u32) -> Mode {
         let (start, total, preferred) = match hz {
+            30 => (11166, 11440, ModeTypeFlags::empty()),
             120 => (2586, 2860, ModeTypeFlags::PREFERRED),
             60 => (5446, 5720, ModeTypeFlags::empty()),
             _ => unreachable!(),
@@ -208,6 +323,86 @@ mod tests {
             connectors: [drm::control::from_u32(1).unwrap()].into(),
             color_state: Default::default(),
             resolved_color: Default::default(),
+        }
+    }
+
+    fn manual(current: &State, pending: &mut State, retired: &Retired) -> Y900PendingMode {
+        Y900PendingMode::stage(current, pending, panel(30), |p| {
+            p.mode = panel(30);
+            p.blob = Some(blob(43, ModeSource::Explicit, retired));
+            Ok(())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn manual_preflight_failure_preserves_original() {
+        let current = state();
+        let mut pending = current.clone();
+        let result = Y900PendingMode::stage(&current, &mut pending, panel(30), |_| {
+            Err(Error::other("TEST_ONLY rejected"))
+        });
+        assert!(result.is_err());
+        assert!(settled(&current, &pending, panel(60)));
+        pending.active = false;
+        assert!(Y900PendingMode::stage(&current, &mut pending, panel(30), |_| unreachable!()).is_err());
+    }
+
+    #[test]
+    fn manual_real_commit_prevents_cancel_and_releases_previous() {
+        let retired = Retired::default();
+        let mut current = state();
+        current.blob = Some(blob(41, ModeSource::Prepared, &retired));
+        let mut pending = current.clone();
+        let ticket = manual(&current, &mut pending, &retired);
+        assert!(!ticket.committed(&current));
+        current = pending.clone();
+        assert!(ticket.committed(&current));
+        assert!(!ticket.cancel(&current, &mut pending));
+        assert_eq!(*retired.lock().unwrap(), [41]);
+        assert_eq!(expected_live_id(&current, &pending), Some(43));
+        drop((current, pending));
+        assert_eq!(*retired.lock().unwrap(), [41, 43]);
+    }
+
+    #[test]
+    fn manual_failed_commit_restores_readback_pair_only() {
+        let retired = Retired::default();
+        let mut current = state();
+        current.blob = Some(blob(41, ModeSource::Readback(Some(99)), &retired));
+        let mut pending = current.clone();
+        pending.blob = Some(blob(42, ModeSource::Prepared, &retired));
+        let ticket = manual(&current, &mut pending, &retired);
+        pending.resolved_color.max_bpc = Some(8);
+        assert!(ticket.cancel(&current, &mut pending));
+        assert_eq!(pending.resolved_color.max_bpc, Some(8));
+        assert_eq!(pending.mode, current.mode);
+        assert_eq!(pending.mode_value(), property::Value::Blob(42));
+        assert_eq!(expected_live_id(&current, &pending), Some(99));
+        assert_eq!(*retired.lock().unwrap(), [43]);
+        drop((current, pending));
+        assert_eq!(*retired.lock().unwrap(), [43, 41, 42]);
+    }
+
+    #[test]
+    fn manual_stale_ticket_cannot_cancel_replacement_or_reset() {
+        for reset in [false, true] {
+            let retired = Retired::default();
+            let mut current = state();
+            let mut pending = current.clone();
+            let ticket = manual(&current, &mut pending, &retired);
+            if reset {
+                current.blob = Some(blob(44, ModeSource::Readback(Some(99)), &retired));
+            } else {
+                pending.blob = Some(blob(45, ModeSource::Explicit, &retired));
+                assert!(!ticket.committed(&pending));
+            }
+            assert!(!ticket.cancel(&current, &mut pending));
+            assert_eq!(pending.mode, panel(30));
+            assert_eq!(
+                pending.mode_value(),
+                property::Value::Blob(if reset { 43 } else { 45 })
+            );
         }
     }
 
