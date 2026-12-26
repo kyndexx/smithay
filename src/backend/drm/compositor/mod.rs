@@ -2814,6 +2814,33 @@ where
         self.debug_flags
     }
 
+    /// Return the existing primary framebuffer and format only when stable,
+    /// fully composited, and without active overlay or cursor planes.
+    /// The returned handle is borrowed from the current frame. Never remove it.
+    pub fn idle_composited_primary(&self) -> Option<(framebuffer::Handle, DrmFormat)> {
+        if self.reset_pending
+            || self.pending_frame.is_some()
+            || self.queued_frame.is_some()
+            || self.next_frame.is_some()
+        {
+            return None;
+        }
+        let primary = self.surface.plane();
+        if self
+            .current_frame
+            .planes
+            .iter()
+            .any(|(handle, state)| *handle != primary && state.config.is_some())
+        {
+            return None;
+        }
+        let current = self.current_frame.plane_buffer(primary)?;
+        if !matches!(&current.buffer, ScanoutBuffer::Swapchain(_)) {
+            return None;
+        }
+        Some((*current.as_ref(), current.format()))
+    }
+
     /// Returns a reference to the underlying drm surface
     pub fn surface(&self) -> &DrmSurface {
         &self.surface
