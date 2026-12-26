@@ -185,9 +185,11 @@ use super::{
 
 mod elements;
 mod frame_result;
+mod y900_scratch;
 
 use elements::*;
 pub use frame_result::*;
+pub use y900_scratch::y900_render_scratch;
 
 impl RenderElementState {
     pub(crate) fn zero_copy(visible_area: usize) -> Self {
@@ -2728,6 +2730,40 @@ where
         let (w, h) = mode.size();
         self.swapchain.resize(w as _, h as _);
         Ok(())
+    }
+
+    /// Attempt a blocking Y900 DSI-1 60/120 Hz transition on an idle compositor.
+    ///
+    /// Requires exclusive KMS ownership, a single active output and a kernel
+    /// supporting this change without a modeset. Retry only queue contention
+    /// (`WouldBlock`) after presentation. Never fall back to `use_mode` on error.
+    /// On success the caller should update its presentation clock. Plane state,
+    /// output geometry, damage history and swapchain dimensions are unchanged.
+    pub fn y900_try_seamless_mode(&mut self, mode: Mode) -> std::io::Result<()> {
+        use super::surface::DrmSurfaceInternal;
+        use std::io::Error;
+
+        let DrmSurfaceInternal::Atomic(surface) = &*self.surface.internal else {
+            return Err(Error::new(ErrorKind::Unsupported, "requires atomic KMS"));
+        };
+        if self.reset_pending || !self.surface.is_active() {
+            return Err(Error::other("inactive or resetting DRM surface"));
+        }
+        if self.pending_frame.is_some() || self.queued_frame.is_some() || self.next_frame.is_some() {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let primary = self
+            .current_frame
+            .plane_buffer(self.surface.plane())
+            .ok_or_else(|| Error::other("no settled primary framebuffer"))?;
+        surface.y900_switch(mode, *primary.as_ref()).map_err(|err| {
+            // Reserve WouldBlock for the frame queue, even on driver EAGAIN.
+            if err.kind() == ErrorKind::WouldBlock {
+                Error::other(err)
+            } else {
+                err
+            }
+        })
     }
 
     /// Returns if Variable Refresh Rate is advertised as supported by the given connector.

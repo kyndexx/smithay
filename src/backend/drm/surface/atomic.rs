@@ -37,13 +37,16 @@ use tracing::{debug, info, info_span, instrument, trace, warn};
 
 use super::{PlaneConfig, PlaneState, VrrSupport};
 
+#[cfg(all(feature = "wayland_frontend", feature = "backend_gbm"))]
+mod y900;
+
 /// Connector color state resolved against the actual properties of the surface's connectors,
 /// ready to be put into an atomic request.
 ///
 /// The `Colorspace` property is an enum property, so the requested [`Colorspace`] is resolved
 /// to its raw value by name, per connector, when the state is staged. HDR metadata is carried
 /// as an already-created property blob.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedColorState {
     /// Raw value of the requested colorspace per connector. Connectors without a
     /// `Colorspace` property (only permitted for [`Colorspace::Default`]) are absent.
@@ -64,11 +67,71 @@ impl Default for ResolvedColorState {
     }
 }
 
+// MODE_ID references belong to the DRM file that created them. A CRTC
+// readback is only an observation, never a reference we may destroy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModeSource {
+    Readback(Option<u64>),
+    Prepared,
+    Explicit,
+}
+
+#[derive(Debug)]
+enum ModeOwner {
+    Device(DrmDeviceFd),
+    #[cfg(all(test, feature = "wayland_frontend", feature = "backend_gbm"))]
+    Test(Arc<Mutex<Vec<u64>>>),
+}
+
+#[derive(Debug)]
+struct ModeBlob {
+    value: property::Value<'static>,
+    source: ModeSource,
+    owner: ModeOwner,
+}
+
+impl ModeBlob {
+    fn create(fd: &DrmDeviceFd, mode: Mode, source: ModeSource) -> std::io::Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            value: fd.create_property_blob(&mode)?,
+            source,
+            owner: ModeOwner::Device(fd.clone()),
+        }))
+    }
+
+    fn prepare(fd: &DrmDeviceFd, mode: Mode, source: ModeSource) -> Result<Arc<Self>, Error> {
+        Self::create(fd, mode, source).map_err(|source| {
+            Error::Access(AccessError {
+                errmsg: "Failed to create mode property blob",
+                dev: fd.dev_path(),
+                source,
+            })
+        })
+    }
+}
+
+impl Drop for ModeBlob {
+    fn drop(&mut self) {
+        let property::Value::Blob(id) = self.value else {
+            return;
+        };
+        match &self.owner {
+            ModeOwner::Device(fd) => {
+                if let Err(err) = fd.destroy_property_blob(id) {
+                    warn!("Failed to destroy mode property blob: {err}");
+                }
+            }
+            #[cfg(all(test, feature = "wayland_frontend", feature = "backend_gbm"))]
+            ModeOwner::Test(retired) => retired.lock().unwrap().push(id),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct State {
     pub active: bool,
     pub mode: Mode,
-    pub blob: property::Value<'static>,
+    blob: Option<Arc<ModeBlob>>,
     pub vrr: bool,
     pub connectors: HashSet<connector::Handle>,
     pub color_state: ConnectorColorState,
@@ -89,8 +152,28 @@ impl PartialEq for State {
 }
 
 impl State {
+    fn mode_value(&self) -> property::Value<'static> {
+        self.blob
+            .as_ref()
+            .map_or(property::Value::Unknown(0), |b| b.value)
+    }
+
+    // Preserve a user's staged request across a resume even if the mode
+    // happens to match what another KMS client left on the CRTC.
+    fn reset_source(&self, pending: &State) -> ModeSource {
+        if let Some(next) = &pending.blob {
+            if next.source == ModeSource::Explicit
+                && !self.blob.as_ref().is_some_and(|old| Arc::ptr_eq(old, next))
+            {
+                return ModeSource::Explicit;
+            }
+        }
+        ModeSource::Prepared
+    }
+
     fn current_state<A: DevPath + ControlDevice>(
         fd: &A,
+        owner: &DrmDeviceFd,
         crtc: crtc::Handle,
         prop_mapping: &mut PropMapping,
     ) -> Result<Self, Error> {
@@ -107,17 +190,6 @@ impl State {
         // we need to be sure, we require a mode to always be set without relying on the compiler.
         // So we cheat, because it works and is easier to handle later.
         let current_mode = crtc_info.mode().unwrap_or_else(|| unsafe { std::mem::zeroed() });
-        let current_blob = match crtc_info.mode() {
-            Some(mode) => fd.create_property_blob(&mode).map_err(|source| {
-                Error::Access(AccessError {
-                    errmsg: "Failed to create Property Blob for mode",
-                    dev: fd.dev_path(),
-                    source,
-                })
-            })?,
-            None => property::Value::Unknown(0),
-        };
-
         let res_handles = fd.resource_handles().map_err(|source| {
             Error::Access(AccessError {
                 errmsg: "Error loading drm resources",
@@ -157,18 +229,21 @@ impl State {
         // Changing a CRTC to active might require a modeset
         let mut active = None;
         let mut vrr = None;
+        let mut live_mode_id = None;
         if let Ok(props) = fd.get_properties(crtc) {
+            let mode_prop = prop_mapping.crtcs.get(&crtc).and_then(|m| m.get("MODE_ID"));
             let active_prop = prop_mapping.crtcs.get(&crtc).and_then(|m| m.get("ACTIVE"));
             let vrr_prop = prop_mapping.crtcs.get(&crtc).and_then(|m| m.get("VRR_ENABLED"));
             let (ids, vals) = props.as_props_and_values();
             for (&id, &val) in ids.iter().zip(vals.iter()) {
+                if Some(&id) == mode_prop && val != 0 {
+                    live_mode_id = Some(val);
+                }
                 if Some(&id) == active_prop {
                     active = property::ValueType::Boolean.convert_value(val).as_boolean();
-                    break;
                 }
                 if Some(&id) == vrr_prop {
                     vrr = property::ValueType::Boolean.convert_value(val).as_boolean();
-                    break;
                 }
             }
         }
@@ -179,6 +254,7 @@ impl State {
         // `max bpc` is deliberately not read back: `None` means "leave the property alone",
         // so reading back the kernel's current value would only force spurious modesets.
         let mut color_state = ConnectorColorState::default();
+        let mut resolved_color = ResolvedColorState::default();
         for conn in &current_connectors {
             let Ok(props) = fd.get_properties(*conn) else {
                 continue;
@@ -187,6 +263,7 @@ impl State {
                 let Ok(info) = fd.get_property(prop) else { continue };
                 match info.name().to_str() {
                     Ok("Colorspace") => {
+                        resolved_color.colorspace_values.insert(*conn, raw);
                         if color_state.colorspace != Colorspace::Default {
                             continue;
                         }
@@ -235,20 +312,23 @@ impl State {
             // This is highly unlikely, but having a false negative should do no harm.
             active: active.unwrap_or(false),
             mode: current_mode,
-            blob: current_blob,
+            blob: crtc_info
+                .mode()
+                .map(|mode| ModeBlob::prepare(owner, mode, ModeSource::Readback(live_mode_id)))
+                .transpose()?,
             // If we don't know the VRR state, the driver doesn't support the property
             vrr: vrr.unwrap_or(false),
             connectors: current_connectors,
             color_state,
             // We don't own the current metadata blob (if any), so don't reference it here;
             // requests are only ever built from the pending state anyway.
-            resolved_color: ResolvedColorState::default(),
+            resolved_color,
         })
     }
 
     fn clear(&mut self) {
         self.mode = unsafe { std::mem::zeroed() };
-        self.blob = property::Value::Unknown(0);
+        self.blob = None;
         self.connectors.clear();
         self.active = false;
         self.vrr = false;
@@ -380,14 +460,8 @@ impl AtomicDrmSurface {
             crtc, plane, mode, connectors
         );
 
-        let state = State::current_state(&*fd, crtc, &mut prop_mapping.write().unwrap())?;
-        let blob = fd.create_property_blob(&mode).map_err(|source| {
-            Error::Access(AccessError {
-                errmsg: "Failed to create Property Blob for mode",
-                dev: fd.dev_path(),
-                source,
-            })
-        })?;
+        let state = State::current_state(&*fd, fd.device_fd(), crtc, &mut prop_mapping.write().unwrap())?;
+        let blob = Some(ModeBlob::prepare(fd.device_fd(), mode, ModeSource::Prepared)?);
         // Resolve the default (SDR) color state, so the first commit resets any color
         // signalling a previous KMS client might have left on the connectors.
         let color_state = ConnectorColorState::default();
@@ -573,7 +647,7 @@ impl AtomicDrmSurface {
             let req = AtomicRequest::build_request(
                 &prop_mapping,
                 self.crtc,
-                Some(pending.blob),
+                Some(pending.mode_value()),
                 pending.vrr,
                 Some(&resolved_color),
                 &connectors,
@@ -634,7 +708,7 @@ impl AtomicDrmSurface {
         let req = AtomicRequest::build_request(
             &prop_mapping,
             self.crtc,
-            Some(pending.blob),
+            Some(pending.mode_value()),
             pending.vrr,
             Some(&pending.resolved_color),
             &connectors,
@@ -702,7 +776,7 @@ impl AtomicDrmSurface {
         let req = AtomicRequest::build_request(
             &prop_mapping,
             self.crtc,
-            Some(pending.blob),
+            Some(pending.mode_value()),
             pending.vrr,
             Some(&resolved_color),
             &conns,
@@ -732,13 +806,7 @@ impl AtomicDrmSurface {
         let mut pending = self.pending.write().unwrap();
 
         // check if new config is supported
-        let new_blob = self.fd.create_property_blob(&mode).map_err(|source| {
-            Error::Access(AccessError {
-                errmsg: "Failed to create Property Blob for mode",
-                dev: self.fd.dev_path(),
-                source,
-            })
-        })?;
+        let new_blob = ModeBlob::prepare(self.device_fd(), mode, ModeSource::Explicit)?;
 
         let test_buffer = self.create_test_buffer(mode.size(), self.plane)?;
 
@@ -758,28 +826,23 @@ impl AtomicDrmSurface {
         let req = AtomicRequest::build_request(
             &prop_mapping,
             self.crtc,
-            Some(new_blob),
+            Some(new_blob.value),
             pending.vrr,
             Some(&pending.resolved_color),
             pending.connectors.iter(),
             [],
             [&plane_state],
         )?;
-        if let Err(err) = self
-            .fd
+        self.fd
             .atomic_commit(
                 AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::TEST_ONLY,
                 req.build()?,
             )
-            .map_err(|_| Error::TestFailed(self.crtc))
-        {
-            let _ = self.fd.destroy_property_blob(new_blob.into());
-            return Err(err);
-        }
+            .map_err(|_| Error::TestFailed(self.crtc))?;
 
         // seems to be, lets change the mode
         pending.mode = mode;
-        pending.blob = new_blob;
+        pending.blob = Some(new_blob);
 
         Ok(())
     }
@@ -882,7 +945,7 @@ impl AtomicDrmSurface {
         let req = AtomicRequest::build_request(
             &prop_mapping,
             self.crtc,
-            Some(pending.blob),
+            Some(pending.mode_value()),
             value,
             Some(&pending.resolved_color),
             &pending.connectors,
@@ -1090,7 +1153,7 @@ impl AtomicDrmSurface {
             let req = AtomicRequest::build_request(
                 &prop_mapping,
                 self.crtc,
-                Some(pending.blob),
+                Some(pending.mode_value()),
                 pending.vrr,
                 Some(&resolved),
                 &pending.connectors,
@@ -1124,7 +1187,8 @@ impl AtomicDrmSurface {
     }
 
     pub fn commit_pending(&self) -> bool {
-        *self.pending.read().unwrap() != *self.state.read().unwrap()
+        let current = self.state.read().unwrap();
+        *current != *self.pending.read().unwrap()
     }
 
     #[instrument(level = "trace", parent = &self.span, skip(self, planes))]
@@ -1161,7 +1225,7 @@ impl AtomicDrmSurface {
         let req = AtomicRequest::build_request(
             &prop_mapping,
             self.crtc,
-            Some(pending.blob),
+            Some(pending.mode_value()),
             pending.vrr,
             Some(&pending.resolved_color),
             &pending_conns,
@@ -1234,7 +1298,7 @@ impl AtomicDrmSurface {
             let req = AtomicRequest::build_request(
                 &prop_mapping,
                 self.crtc,
-                Some(pending.blob),
+                Some(pending.mode_value()),
                 pending.vrr,
                 Some(&pending.resolved_color),
                 &pending_conns,
@@ -1250,23 +1314,6 @@ impl AtomicDrmSurface {
 
                 return Err(Error::TestFailed(self.crtc));
             } else {
-                if current.mode != pending.mode {
-                    if let Err(err) = self.fd.destroy_property_blob(current.blob.into()) {
-                        warn!("Failed to destroy old mode property blob: {}", err);
-                    }
-                }
-                // Like the mode blob: once the property moves off the old metadata blob, the
-                // kernel keeps it alive as long as needed, so it's safe to release it now.
-                if current.resolved_color.hdr_blob != pending.resolved_color.hdr_blob {
-                    if let property::Value::Blob(id) = current.resolved_color.hdr_blob {
-                        if id != 0 {
-                            if let Err(err) = self.fd.destroy_property_blob(id) {
-                                warn!("Failed to destroy old HDR metadata property blob: {}", err);
-                            }
-                        }
-                    }
-                }
-
                 // new config
                 req
             }
@@ -1301,6 +1348,17 @@ impl AtomicDrmSurface {
             });
 
         if result.is_ok() {
+            // Only the real commit releases the previous shared mode blob.
+            if current.resolved_color.hdr_blob != pending.resolved_color.hdr_blob {
+                if let property::Value::Blob(id) = current.resolved_color.hdr_blob {
+                    if id != 0 {
+                        if let Err(err) = self.fd.destroy_property_blob(id) {
+                            warn!("Failed to destroy old HDR metadata property blob: {}", err);
+                        }
+                    }
+                }
+            }
+
             *current = pending.clone();
             for plane in planes.iter() {
                 if plane.config.is_some() {
@@ -1458,24 +1516,24 @@ impl AtomicDrmSurface {
         &self,
         fd: Option<&B>,
     ) -> Result<(), Error> {
-        *self.state.write().unwrap() = if let Some(fd) = fd {
-            State::current_state(fd, self.crtc, &mut self.prop_mapping.write().unwrap())?
-        } else {
-            State::current_state(&*self.fd, self.crtc, &mut self.prop_mapping.write().unwrap())?
-        };
-
-        // Re-initialize the mode blob which might got lost after suspend/resume
+        let mut current = self.state.write().unwrap();
         let mut pending = self.pending.write().unwrap();
-        let blob = self.fd.create_property_blob(&pending.mode).map_err(|source| {
-            Error::Access(AccessError {
-                errmsg: "Failed to create Property Blob for mode",
-                dev: self.fd.dev_path(),
-                source,
-            })
-        })?;
-
-        let old_blob = std::mem::replace(&mut pending.blob, blob);
-        let _ = self.fd.destroy_property_blob(old_blob.into());
+        let observed = if let Some(fd) = fd {
+            State::current_state(
+                fd,
+                self.device_fd(),
+                self.crtc,
+                &mut self.prop_mapping.write().unwrap(),
+            )?
+        } else {
+            State::current_state(
+                &*self.fd,
+                self.device_fd(),
+                self.crtc,
+                &mut self.prop_mapping.write().unwrap(),
+            )?
+        };
+        let prepared = ModeBlob::prepare(self.device_fd(), pending.mode, current.reset_source(&pending))?;
 
         // Re-initialize the HDR metadata blob, which might have gotten lost after
         // suspend/resume; the pending color state then re-asserts itself on the next commit,
@@ -1499,6 +1557,8 @@ impl AtomicDrmSurface {
             }
         }
 
+        *current = observed;
+        pending.blob = Some(prepared);
         Ok(())
     }
 
