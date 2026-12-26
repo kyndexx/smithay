@@ -31,6 +31,35 @@ fn panel_mode(mode: Mode) -> bool {
         && raw.type_ == kind.bits()
 }
 
+// A VT handoff may leave the *other* valid timing on this CRTC. Do not
+// resubmit a stale transient rate with the first ordinary frame commit.
+fn resume_mode(
+    observed: &State,
+    pending: &State,
+    source: ModeSource,
+    connector: connector::Handle,
+    advertised: &[Mode],
+) -> Mode {
+    if source == ModeSource::Prepared
+        && observed.active
+        && pending.active
+        && !observed.vrr
+        && !pending.vrr
+        && observed.connectors.len() == 1
+        && observed.connectors.contains(&connector)
+        && observed.connectors == pending.connectors
+        && observed.mode.vrefresh() != pending.mode.vrefresh()
+        && panel_mode(observed.mode)
+        && panel_mode(pending.mode)
+        && advertised.contains(&observed.mode)
+        && advertised.contains(&pending.mode)
+    {
+        observed.mode
+    } else {
+        pending.mode
+    }
+}
+
 // The first frame after handoff or reset may be a page flip. In that case
 // both userspace blobs are local copies and neither is the live MODE_ID.
 // Only accept the unmodified, automatically prepared copy. An explicit
@@ -160,6 +189,23 @@ impl Y900PendingMode {
 }
 
 impl AtomicDrmSurface {
+    pub(in crate::backend::drm) fn y900_reset_state(
+        &self,
+        info: &connector::Info,
+    ) -> Result<(), super::Error> {
+        self.reset_state_with_mode::<super::super::DrmSurface>(None, |observed, pending, source| {
+            if self.active.load(Ordering::SeqCst)
+                && info.interface() == connector::Interface::DSI
+                && info.interface_id() == 1
+                && info.state() == connector::State::Connected
+            {
+                resume_mode(observed, pending, source, info.handle(), info.modes())
+            } else {
+                pending.mode
+            }
+        })
+    }
+
     pub(in crate::backend::drm) fn y900_stage_manual_mode(
         &self,
         target: Mode,
@@ -323,6 +369,51 @@ mod tests {
             connectors: [drm::control::from_u32(1).unwrap()].into(),
             color_state: Default::default(),
             resolved_color: Default::default(),
+        }
+    }
+
+    #[test]
+    fn vt_resume_adopts_only_the_live_pair_on_the_same_active_route() {
+        let modes = [panel(60), panel(120)];
+        let conn = drm::control::from_u32(1).unwrap();
+        for (old, live) in [(modes[0], modes[1]), (modes[1], modes[0])] {
+            let mut pending = state();
+            pending.mode = old;
+            let mut observed = pending.clone();
+            observed.mode = live;
+            observed.blob = Some(blob(40, ModeSource::Readback(Some(99)), &Retired::default()));
+            let select = |state: &State| resume_mode(state, &pending, ModeSource::Prepared, conn, &modes);
+            assert_eq!(select(&observed), live);
+            assert_eq!(
+                resume_mode(&observed, &pending, ModeSource::Explicit, conn, &modes),
+                old
+            );
+            assert_eq!(
+                resume_mode(&observed, &pending, ModeSource::Prepared, conn, &[old]),
+                old
+            );
+            let mut other = observed.clone();
+            other.mode = panel(30);
+            assert_eq!(
+                resume_mode(&other, &pending, ModeSource::Prepared, conn, &[old, other.mode]),
+                old
+            );
+            other = observed.clone();
+            other.connectors.insert(drm::control::from_u32(2).unwrap());
+            assert_eq!(select(&other), old);
+            other.connectors.remove(&conn);
+            assert_eq!(select(&other), old);
+            other = observed.clone();
+            other.active = false;
+            assert_eq!(select(&other), old);
+            other = observed.clone();
+            other.vrr = true;
+            assert_eq!(select(&other), old);
+
+            pending.mode = select(&observed);
+            pending.blob = Some(blob(42, ModeSource::Prepared, &Retired::default()));
+            assert!(settled(&observed, &pending, old));
+            assert_eq!(expected_live_id(&observed, &pending), Some(99));
         }
     }
 

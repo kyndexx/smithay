@@ -1521,6 +1521,14 @@ impl AtomicDrmSurface {
         &self,
         fd: Option<&B>,
     ) -> Result<(), Error> {
+        self.reset_state_with_mode(fd, |_, pending, _| pending.mode)
+    }
+
+    fn reset_state_with_mode<B: DevPath + ControlDevice + 'static>(
+        &self,
+        fd: Option<&B>,
+        select: impl FnOnce(&State, &State, ModeSource) -> Mode,
+    ) -> Result<(), Error> {
         let mut current = self.state.write().unwrap();
         let mut pending = self.pending.write().unwrap();
         let observed = if let Some(fd) = fd {
@@ -1538,7 +1546,9 @@ impl AtomicDrmSurface {
                 &mut self.prop_mapping.write().unwrap(),
             )?
         };
-        let prepared = ModeBlob::prepare(self.device_fd(), pending.mode, current.reset_source(&pending))?;
+        let source = current.reset_source(&pending);
+        let mode = select(&observed, &pending, source);
+        let prepared = ModeBlob::prepare(self.device_fd(), mode, source)?;
 
         // Re-initialize the HDR metadata blob, which might have gotten lost after
         // suspend/resume; the pending color state then re-asserts itself on the next commit,
@@ -1563,6 +1573,7 @@ impl AtomicDrmSurface {
         }
 
         *current = observed;
+        pending.mode = mode;
         pending.blob = Some(prepared);
         Ok(())
     }

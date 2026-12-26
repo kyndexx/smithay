@@ -2546,6 +2546,19 @@ where
         Ok(())
     }
 
+    /// Reset an opted-in Y900 compositor after VT activation. Adopt an
+    /// inherited DSI-1 timing within the 60/120 Hz pair, leaving explicit
+    /// modesets and all other pending properties alone. No commit is sent.
+    pub fn y900_reset_state(&mut self, connector: &connector::Info) -> Result<(), DrmError> {
+        use super::surface::DrmSurfaceInternal;
+        let DrmSurfaceInternal::Atomic(surface) = &*self.surface.internal else {
+            return self.reset_state();
+        };
+        surface.y900_reset_state(connector)?;
+        self.reset_pending = true;
+        Ok(())
+    }
+
     #[profiling::function]
     fn submit(&mut self) -> FrameResult<(), A, F> {
         let QueuedFrame {
