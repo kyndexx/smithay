@@ -347,15 +347,21 @@ impl<D: AsFd + Clone + 'static, U> DrmCompositor<GbmAllocator<D>, GbmFramebuffer
     /// A separate opt-in permits one static power measurement after the
     /// first verified presentation. Never extend an outstanding submission.
     pub fn y900_hold_static(&self, ticket: &mut Y900HalfTicket) -> io::Result<()> {
+        let interval = match (
+            std::env::var_os("NIRI_Y900_STATIC_POWER"),
+            std::env::var_os("NIRI_Y900_PORTRAIT"),
+        ) {
+            (Some(value), None) if value == "168" => 168_500,
+            (None, Some(value)) if value == "90" => 12_500,
+            _ => return Err(Error::other("unexpected Y900 hold profile")),
+        };
         require(
-            !ticket.held
-                && Instant::now() < ticket.deadline
-                && std::env::var("NIRI_Y900_STATIC_POWER").as_deref() == Ok("168"),
+            !ticket.held && Instant::now() < ticket.deadline,
             "unexpected Y900 static hold",
         )?;
         self.y900_verify_half(ticket)?;
         ticket.held = true;
-        ticket.deadline = Instant::now() + Duration::from_millis(168_500);
+        ticket.deadline = Instant::now() + Duration::from_millis(interval);
         Ok(())
     }
 

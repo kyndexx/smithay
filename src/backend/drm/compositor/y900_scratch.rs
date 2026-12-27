@@ -20,7 +20,10 @@ fn validate(
         || format.modifier == DrmModifier::Invalid
         || !scale.is_finite()
         || scale <= 0.
-        || transform != Transform::Normal
+        || !(transform == Transform::Normal
+            || (transform == Transform::_90
+                && std::env::var("NIRI_Y900_PORTRAIT").as_deref() == Ok("90")
+                && std::env::var_os("NIRI_Y900_STATIC_POWER").is_none()))
     {
         return Err(Error::new(
             ErrorKind::InvalidInput,
@@ -78,7 +81,7 @@ where
         .render_output(renderer, &mut fb, 0, &scene, Color32F::TRANSPARENT)
         .map_err(|err| Error::other(format!("Y900 scratch render: {err}")))?;
     result.sync.wait().map_err(Error::other)?;
-    let full = Rectangle::<i32, Physical>::from_size(TARGET.into());
+    let full = Rectangle::<i32, Physical>::from_size(transform.invert().transform_size(TARGET.into()));
     if result.damage.map(Vec::as_slice) != Some(&[full][..])
         || !result.states.states.values().any(|state| state.visible_area > 0)
     {
