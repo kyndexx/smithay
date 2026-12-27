@@ -36,6 +36,19 @@ pub struct GbmFramebuffer {
     drm: DrmDeviceFd,
 }
 
+#[cfg(feature = "wayland_frontend")]
+impl GbmFramebuffer {
+    // No legacy ADDFB fallback and no format reinterpretation for the Y900 lab.
+    pub(super) fn y900_explicit(drm: &DrmDeviceFd, bo: &GbmBuffer) -> std::io::Result<Self> {
+        let fb = drm.add_planar_framebuffer(bo, FbCmd2Flags::MODIFIERS)?;
+        Ok(Self {
+            fb,
+            format: Buffer::format(bo),
+            drm: drm.clone(),
+        })
+    }
+}
+
 impl Drop for GbmFramebuffer {
     #[inline]
     fn drop(&mut self) {

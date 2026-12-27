@@ -185,11 +185,13 @@ use super::{
 
 mod elements;
 mod frame_result;
+mod y900_half;
 mod y900_scratch;
 
 pub use super::surface::atomic::Y900PendingMode;
 use elements::*;
 pub use frame_result::*;
+pub use y900_half::Y900HalfTicket;
 pub use y900_scratch::y900_render_scratch;
 
 impl RenderElementState {
@@ -216,6 +218,7 @@ enum ScanoutBuffer<B: Buffer> {
     Wayland(crate::backend::renderer::utils::Buffer),
     Swapchain(Arc<Slot<B>>),
     Cursor(Arc<GbmBuffer>),
+    Y900Half(Arc<GbmBuffer>),
 }
 
 impl<B: Buffer> Clone for ScanoutBuffer<B> {
@@ -224,6 +227,7 @@ impl<B: Buffer> Clone for ScanoutBuffer<B> {
             Self::Wayland(arg0) => Self::Wayland(arg0.clone()),
             Self::Swapchain(arg0) => Self::Swapchain(arg0.clone()),
             Self::Cursor(arg0) => Self::Cursor(arg0.clone()),
+            Self::Y900Half(bo) => Self::Y900Half(bo.clone()),
         }
     }
 }
