@@ -26,6 +26,7 @@ pub struct Y900HalfTicket {
     half: State,
     mode_id: u64,
     deadline: Instant,
+    held: bool,
     restore_attempted: bool,
     restore_submitted: bool,
 }
@@ -329,6 +330,7 @@ impl<D: AsFd + Clone + 'static, U> DrmCompositor<GbmAllocator<D>, GbmFramebuffer
             half,
             mode_id,
             deadline,
+            held: false,
             restore_attempted: false,
             restore_submitted: false,
         };
@@ -342,6 +344,21 @@ impl<D: AsFd + Clone + 'static, U> DrmCompositor<GbmAllocator<D>, GbmFramebuffer
         self.y900_check_frame(&ticket.half, HALF, ticket.mode_id)
     }
 
+    /// A separate opt-in permits one static power measurement after the
+    /// first verified presentation. Never extend an outstanding submission.
+    pub fn y900_hold_static(&self, ticket: &mut Y900HalfTicket) -> io::Result<()> {
+        require(
+            !ticket.held
+                && Instant::now() < ticket.deadline
+                && std::env::var("NIRI_Y900_STATIC_POWER").as_deref() == Ok("168"),
+            "unexpected Y900 static hold",
+        )?;
+        self.y900_verify_half(ticket)?;
+        ticket.held = true;
+        ticket.deadline = Instant::now() + Duration::from_millis(168_500);
+        Ok(())
+    }
+
     /// Queue the saved native primary once, after a confirmed half-size flip.
     /// Only valid on the original unlocked, uninterrupted test page.
     pub fn y900_queue_native(&mut self, ticket: &mut Y900HalfTicket, user_data: U) -> io::Result<()> {
@@ -349,6 +366,9 @@ impl<D: AsFd + Clone + 'static, U> DrmCompositor<GbmAllocator<D>, GbmFramebuffer
             !std::mem::replace(&mut ticket.restore_attempted, true),
             "Y900 restore already attempted",
         )?;
+        if ticket.held {
+            ticket.deadline = ticket.deadline.min(Instant::now() + Duration::from_millis(500));
+        }
         self.y900_submit(ticket, false, user_data)?;
         ticket.restore_submitted = true;
         Ok(())
