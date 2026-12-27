@@ -186,6 +186,7 @@ use super::{
 mod elements;
 mod frame_result;
 mod y900_half;
+mod y900_render;
 mod y900_scratch;
 
 pub use super::surface::atomic::Y900PendingMode;
@@ -1083,6 +1084,7 @@ where
     next_frame: Option<PreparedFrame<A, F>>,
 
     swapchain: Swapchain<A>,
+    y900_render: y900_render::Target,
 
     cursor_size: Size<i32, Physical>,
     cursor_state: Option<CursorState<G>>,
@@ -1265,6 +1267,7 @@ where
                         queued_frame: None,
                         next_frame: None,
                         swapchain,
+                        y900_render: y900_render::Target::Native,
                         framebuffer_exporter,
                         cursor_size,
                         cursor_state,
@@ -1447,6 +1450,7 @@ where
             queued_frame: None,
             next_frame: None,
             swapchain,
+            y900_render: y900_render::Target::Native,
             framebuffer_exporter,
             cursor_size,
             cursor_state,
@@ -1778,14 +1782,6 @@ where
             .unwrap()
             .clone();
 
-        let mut opaque_regions: Vec<Rectangle<i32, Physical>> = std::mem::take(&mut self.opaque_regions);
-        std::mem::swap(&mut self.previous_element_states, &mut self.element_states);
-        let mut element_states = std::mem::take(&mut self.element_states);
-        element_states.reserve(std::cmp::min(elements.len(), self.planes.overlay.len()));
-        let mut render_element_states = RenderElementStates {
-            states: HashMap::with_capacity(elements.len()),
-        };
-
         // So first we want to create a clean state, for that we have to reset all overlay and cursor planes
         // to nothing. We only want to test if the primary plane alone can be used for scan-out.
         let mut next_frame_state: FrameState<
@@ -1852,6 +1848,18 @@ where
         // unconditionally set the primary plane state
         // if this would fail the test we are screwed anyway
         next_frame_state.set_state(self.surface.plane(), primary_plane_state.clone());
+
+        if self.y900_render != y900_render::Target::Native {
+            return self.y900_render_primary(renderer, elements, clear_color, dmabuf, next_frame_state);
+        }
+
+        let mut opaque_regions: Vec<Rectangle<i32, Physical>> = std::mem::take(&mut self.opaque_regions);
+        std::mem::swap(&mut self.previous_element_states, &mut self.element_states);
+        let mut element_states = std::mem::take(&mut self.element_states);
+        element_states.reserve(std::cmp::min(elements.len(), self.planes.overlay.len()));
+        let mut render_element_states = RenderElementStates {
+            states: HashMap::with_capacity(elements.len()),
+        };
 
         // This holds all elements that are visible on the output
         // A element is considered visible if it intersects with the output geometry
@@ -2498,6 +2506,9 @@ where
     /// *Note*: This function should not be followed up with [`DrmCompositor::frame_submitted`]
     /// and will not generate a vblank event on the underlying device.
     pub fn commit_frame(&mut self) -> FrameResult<(), A, F> {
+        if self.y900_render != y900_render::Target::Native {
+            return Err(FrameError::EmptyFrame);
+        }
         if !self.surface.is_active() {
             return Err(FrameErrorType::<A, F>::DrmError(DrmError::DeviceInactive));
         }
@@ -2546,6 +2557,7 @@ where
     /// to reset it's internal state.
     pub fn reset_state(&mut self) -> Result<(), DrmError> {
         self.surface.reset_state()?;
+        self.y900_reset_target();
         self.reset_pending = true;
         Ok(())
     }
@@ -2559,6 +2571,7 @@ where
             return self.reset_state();
         };
         surface.y900_reset_state(connector)?;
+        self.y900_reset_target();
         self.reset_pending = true;
         Ok(())
     }
@@ -2571,6 +2584,9 @@ where
         } = self.queued_frame.take().unwrap();
 
         let allow_partial_update = prepared_frame.kind == PreparedFrameKind::Partial;
+        if self.y900_render != y900_render::Target::Native && self.surface.commit_pending() {
+            return Err(FrameError::EmptyFrame);
+        }
         let flip = if self.surface.commit_pending() {
             prepared_frame
                 .frame
@@ -2644,6 +2660,9 @@ where
     pub fn frame_submitted(&mut self) -> FrameResult<Option<U>, A, F> {
         if let Some(PendingFrame { mut frame, user_data }) = self.pending_frame.take() {
             std::mem::swap(&mut frame, &mut self.current_frame);
+            if self.y900_render == y900_render::Target::Restoring {
+                self.y900_render = y900_render::Target::Native;
+            }
             if self.queued_frame.is_some() {
                 self.submit()?;
             }
@@ -2744,6 +2763,9 @@ where
     /// [`crtc`] or any of the
     /// pending [`connector`]s.
     pub fn use_mode(&mut self, mode: Mode) -> FrameResult<(), A, F> {
+        if self.y900_render != y900_render::Target::Native {
+            return Err(FrameError::EmptyFrame);
+        }
         self.surface.use_mode(mode).map_err(FrameError::DrmError)?;
         let (w, h) = mode.size();
         self.swapchain.resize(w as _, h as _);
@@ -2757,6 +2779,11 @@ where
     /// this as a fallback for automatic refresh changes.
     pub fn y900_stage_manual_mode(&mut self, mode: Mode) -> std::io::Result<Y900PendingMode> {
         use super::surface::DrmSurfaceInternal;
+        if self.y900_render != y900_render::Target::Native {
+            return Err(std::io::Error::other(
+                "restore native rendering before a mode change",
+            ));
+        }
         let DrmSurfaceInternal::Atomic(surface) = &*self.surface.internal else {
             return Err(std::io::ErrorKind::Unsupported.into());
         };
@@ -2794,6 +2821,9 @@ where
         use super::surface::DrmSurfaceInternal;
         use std::io::Error;
 
+        if self.y900_render != y900_render::Target::Native {
+            return Err(Error::other("restore native rendering before a timing change"));
+        }
         let DrmSurfaceInternal::Atomic(surface) = &*self.surface.internal else {
             return Err(Error::new(ErrorKind::Unsupported, "requires atomic KMS"));
         };
@@ -2835,6 +2865,9 @@ where
     /// Check [`DrmCompositor::vrr_supported`], which indicates if VRR can be
     /// used without a modeset on the attached connectors.
     pub fn use_vrr(&mut self, vrr: bool) -> FrameResult<(), A, F> {
+        if vrr && self.y900_render != y900_render::Target::Native {
+            return Err(FrameError::EmptyFrame);
+        }
         self.surface.use_vrr(vrr).map_err(FrameError::DrmError)
     }
 
@@ -2882,6 +2915,9 @@ where
     ///
     /// See [`DrmSurface::use_color_state`] for more details.
     pub fn use_color_state(&mut self, state: ConnectorColorState) -> FrameResult<(), A, F> {
+        if self.y900_render != y900_render::Target::Native && state != self.surface.pending_color_state() {
+            return Err(FrameError::EmptyFrame);
+        }
         self.surface.use_color_state(state).map_err(FrameError::DrmError)
     }
 
@@ -2950,6 +2986,9 @@ where
         code: DrmFourcc,
         modifiers: impl IntoIterator<Item = DrmModifier>,
     ) -> Result<(), FrameErrorType<A, F>> {
+        if self.y900_render != y900_render::Target::Native {
+            return Err(FrameError::EmptyFrame);
+        }
         let (swapchain, is_oapque) = Self::test_format(
             &self.surface,
             self.supports_fencing,
@@ -4253,6 +4292,7 @@ where
     /// Calling [`queue_frame`][Self::queue_frame] will re-enable.
     pub fn clear(&mut self) -> Result<(), DrmError> {
         self.surface.clear()?;
+        self.y900_reset_target();
 
         self.current_frame
             .planes

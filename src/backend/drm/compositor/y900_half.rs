@@ -39,7 +39,7 @@ fn parameter(key: &str) -> io::Result<String> {
     std::fs::read_to_string(format!("/sys/module/msm/parameters/{key}"))
 }
 
-fn checks() -> io::Result<u64> {
+pub(super) fn checks() -> io::Result<u64> {
     parameter("y900_2x_checks")?.trim().parse().map_err(Error::other)
 }
 
@@ -97,6 +97,10 @@ fn geometry(src: (i32, i32)) -> [u64; 8] {
 // Check the live KMS routing rather than trusting only the compositor's cache.
 fn live(drm: &DrmSurface, fb: framebuffer::Handle, src: (i32, i32)) -> io::Result<u64> {
     health()?;
+    live_route(drm, fb, src)
+}
+
+pub(super) fn live_route(drm: &DrmSurface, fb: framebuffer::Handle, src: (i32, i32)) -> io::Result<u64> {
     require(
         drm.is_active()
             && !drm.is_legacy()
